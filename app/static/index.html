@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>晶圆中测 · 多工位抽检协同台</title>
+  <link rel="icon" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">◎</span>
+      <div>
+        <h1>晶圆中测 · 多工位同时抽检</h1>
+        <p class="subtitle">128×128 底图 · 多单快照暂存 · 冲突合入 · 持久卷压实</p>
+      </div>
+    </div>
+    <div class="chips" id="globalChips">
+      <div class="chip chip-version" title="底图当前版号（初始 0 版全空，每次合入递增）">
+        <span class="chip-label">底图版号</span>
+        <strong id="chipVersion">v0</strong>
+      </div>
+      <div class="chip" title="当前在途（未合入、未作废）订单数">
+        <span class="chip-label">在途单</span>
+        <strong id="chipActive">0</strong>
+      </div>
+      <div class="chip" title="持久卷数据文件占用字节数（快照 + 预写日志）">
+        <span class="chip-label">持久卷</span>
+        <strong id="chipVolume">0 B</strong>
+        <em id="chipVolumeRaw"></em>
+      </div>
+      <button class="btn btn-primary" id="btnCompact" type="button"
+              title="在线压实持久卷；压实期间读写照常">
+        <span class="btn-icon">⇜</span> 在线压实
+      </button>
+      <button class="btn btn-ghost" id="btnRefresh" type="button" title="刷新全部状态">↻ 刷新</button>
+      <label class="auto"><input type="checkbox" id="autoPoll" checked /> 自动刷新</label>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left: map canvas + rectangle query -->
+    <section class="panel map-panel">
+      <div class="panel-head">
+        <h2>底图 / 订单时点视图</h2>
+        <div class="seg" id="viewSeg">
+          <button type="button" data-view="base" class="seg-btn active">底图当前版</button>
+          <button type="button" data-view="order" class="seg-btn" id="segOrderView" disabled>
+            选中在途单（开单基线＋本单暂存）
+          </button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="gridCanvas" width="128" height="128" aria-label="128乘128晶圆底图"></canvas>
+        <div class="hover-readout" id="hoverReadout">坐标 (-, -) · 档码 -</div>
+      </div>
+
+      <div class="paint-bar">
+        <label class="tool">
+          画笔
+          <select id="paintTool">
+            <option value="set">设档</option>
+            <option value="remove">拔除置空（0）</option>
+          </select>
+        </label>
+        <label class="tool" id="gradeWrap">
+          分档码
+          <input type="number" id="paintGrade" min="1" max="255" value="7" />
+        </label>
+        <span class="hint" id="paintHint">在画布上点击 / 拖拽即可把改动加入“待提交批次”（仅作用于选中订单）</span>
+        <span class="pending-count" id="pendingCount">待批 0 格</span>
+        <button class="btn btn-ghost" id="btnClearPending" type="button">清空待批</button>
+        <button class="btn btn-accent" id="btnSubmitPending" type="button" disabled>
+          暂存本批
+        </button>
+      </div>
+
+      <details class="batch-editor" open>
+        <summary>精确批次 / 矩形批量录入（直接调用分批暂存）</summary>
+        <div class="batch-grid">
+          <div class="field-row">
+            <label>矩形闭区间 x1,y1,x2,y2
+              <input type="number" id="rectX1" value="0" min="0" max="127" />
+              <input type="number" id="rectY1" value="0" min="0" max="127" />
+              <input type="number" id="rectX2" value="7" min="0" max="127" />
+              <input type="number" id="rectY2" value="7" min="0" max="127" />
+            </label>
+            <label>档码
+              <input type="number" id="rectGrade" value="3" min="0" max="255" />
+            </label>
+            <button class="btn btn-accent" id="btnRectBatch" type="button">整矩形暂存一批</button>
+          </div>
+          <div class="field-row">
+            <label class="grow">逐行坐标改动，每行 <code>x,y,档码</code>（档码 0 = 拔除；批内坐标重复或越界整批拒收）
+              <textarea id="manualChanges" rows="3" placeholder="0,0,5&#10;1,1,0&#10;127,127,255"></textarea>
+            </label>
+            <button class="btn btn-accent" id="btnManualBatch" type="button">提交文本批次</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="query-box">
+        <div class="panel-head compact">
+          <h3>闭区间矩形查询 · 同一时点各档计数</h3>
+        </div>
+        <div class="field-row">
+          <label>x1 <input type="number" id="qX1" value="0" min="0" max="127" /></label>
+          <label>y1 <input type="number" id="qY1" value="0" min="0" max="127" /></label>
+          <label>x2 <input type="number" id="qX2" value="127" min="0" max="127" /></label>
+          <label>y2 <input type="number" id="qY2" value="127" min="0" max="127" /></label>
+          <button class="btn btn-primary" id="btnQueryBase" type="button">查底图</button>
+          <button class="btn btn-primary" id="btnQueryOrder" type="button" disabled>查选中单</button>
+          <button class="btn btn-ghost" id="btnClearRectMark" type="button">清除框选</button>
+        </div>
+        <div id="queryResult" class="query-result muted">尚未查询。默认查询整幅 128×128。</div>
+      </div>
+    </section>
+
+    <!-- Right: orders + selected order -->
+    <aside class="side">
+      <section class="panel orders-panel">
+        <div class="panel-head">
+          <h2>在途单 <span class="badge" id="orderBadge">0</span></h2>
+          <button class="btn btn-primary" id="btnOpenOrder" type="button">＋ 开新单</button>
+        </div>
+        <p class="rule-hint">新单绑定当前底图版号作为开单基线；可同时开多张，各自分批暂存、互不影响。</p>
+        <div id="orderList" class="order-list"></div>
+      </section>
+
+      <section class="panel detail-panel" id="detailPanel">
+        <div class="panel-head">
+          <h2>订单明细</h2>
+          <span id="detailTitle" class="muted">未选择订单</span>
+        </div>
+        <div id="orderDetail" class="order-detail">
+          <p class="muted">从左侧订单列表选择一张在途单，查看其开单基线与本单暂存；冲突合入后可在此查看冲突坐标与最后改版号。</p>
+        </div>
+      </section>
+
+      <section class="panel log-panel">
+        <div class="panel-head"><h2>操作反馈 / 冲突报告</h2>
+          <button class="btn btn-ghost tiny" id="btnClearLog" type="button">清空</button>
+        </div>
+        <div id="eventLog" class="event-log"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>规则：越界或批内坐标重复 → 整批拒收；空单拒合；合入冲突整单拒绝并报告冲突坐标及最后改它的版号；合入原子递增版号，重复提交返回原版号；作废单与拔除项重启后不复活。</span>
+  </footer>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

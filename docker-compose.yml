@@ -1,0 +1,32 @@
+services:
+  wafer-inspect:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wafer-inspect-app:latest
+    container_name: wafer-inspect
+    restart: unless-stopped
+    ports:
+      # Canonical API + web UI on 8000; 8080 is published as a convenience
+      # for harnesses/proxies that default to that port.
+      - "8000:8000"
+      - "8080:8000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8000"
+      DATA_DIR: /data
+    volumes:
+      # Named persistent volume: survives `docker compose restart` and
+      # `docker compose down` (without -v); crash/restart recovery replays
+      # the WAL and reloads the compacted snapshot from it.
+      - wafer-data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+
+volumes:
+  wafer-data:
+    name: wafer-inspect-data

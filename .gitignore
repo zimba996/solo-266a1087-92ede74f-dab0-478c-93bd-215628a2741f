@@ -1,0 +1,17 @@
+# Local runtime data (WAL + snapshot) — never commit.
+/data/
+/data-*/
+*.db
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+*.swp
