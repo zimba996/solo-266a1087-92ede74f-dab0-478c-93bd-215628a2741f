@@ -14,6 +14,7 @@ const state = {
   markRect: null,          // rectangle drawn on canvas from query
   pollTimer: null,
   busy: false,
+  retention: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -23,8 +24,13 @@ const $ = (id) => document.getElementById(id);
 async function api(path, options = {}) {
   const opts = { method: 'GET', headers: {}, ...options };
   if (opts.body !== undefined && typeof opts.body !== 'string') {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(opts.body);
+    if (typeof Blob !== 'undefined' && opts.body instanceof Blob) {
+      // Binary upload (TIFF scan package): send raw; browser sets the type.
+      opts.headers['Content-Type'] = 'application/octet-stream';
+    } else {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
   }
   let res;
   try {
@@ -127,8 +133,46 @@ async function refreshStatus(silent = true) {
         setView('base');
       }
     }
+    syncTiffButton();
+    refreshRetention(st);
   } catch (e) {
     if (!silent) toast('状态刷新失败: ' + e.message, 'err');
+  }
+}
+
+function syncTiffButton() {
+  const btn = $('btnUploadTiff');
+  if (!btn) return;
+  const sel = state.selectedId && state.status
+    ? state.status.orders.find((o) => o.id === state.selectedId)
+    : null;
+  btn.disabled = !(sel && sel.status === 'active') || !$('tiffFile').files.length;
+}
+
+async function refreshRetention(st) {
+  try {
+    const r = await api('/api/retention');
+    state.retention = r;
+    const meta = $('retentionMeta');
+    if (meta) {
+      meta.textContent = '水位 v' + r.water_mark +
+        ' · 留存 ' + r.retained_count + ' 版 [' +
+        (r.retained_versions[0] ?? '-') + '..' +
+        (r.retained_versions[r.retained_versions.length - 1] ?? '-') +
+        '] · 在途下载 ' + r.active_downloads;
+    }
+    const wm = $('waterMark');
+    if (wm && document.activeElement !== wm) {
+      wm.value = r.water_mark;
+      wm.min = r.water_mark;
+    }
+    const dlTo = $('dlTo');
+    if (dlTo && document.activeElement !== dlTo) dlTo.value = r.current_version;
+    const dlFrom = $('dlFrom');
+    if (dlFrom && document.activeElement !== dlFrom) dlFrom.value = r.water_mark;
+    $('waterHint').textContent = '当前底图 v' + r.current_version;
+  } catch (e) {
+    // retention panel is optional; keep the rest of the page working
   }
 }
 
@@ -754,6 +798,112 @@ function stopPolling() {
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = null;
 }
+
+/* ---------------- TIFF scanner-package intake ---------------- */
+
+$('tiffFile').addEventListener('change', syncTiffButton);
+
+$('btnUploadTiff').addEventListener('click', async () => {
+  if (!state.selectedId) { toast('请先选择一张在途单', 'err'); return; }
+  const file = $('tiffFile').files[0];
+  if (!file) { toast('请选择 TIFF 扫描包', 'err'); return; }
+  const cap = parseInt($('tiffCap').value, 10);
+  if (!Number.isInteger(cap) || cap < 16384) {
+    toast('解压字节上限必须是 >=16384 的整数', 'err'); return;
+  }
+  const btn = $('btnUploadTiff');
+  btn.disabled = true;
+  $('tiffResult').className = 'query-result';
+  $('tiffResult').textContent = '上传解析中（' + fmtBytes(file.size) + '）…';
+  try {
+    const path = '/api/orders/' + encodeURIComponent(state.selectedId) +
+      '/tiff?decompress_cap=' + encodeURIComponent(cap);
+    const res = await api(path, { method: 'POST', body: file });
+    $('tiffResult').className = 'query-result ok-text';
+    $('tiffResult').textContent =
+      '已接收 ' + res.pages + ' 页（含档码 ' + res.pages_with_grades +
+      ' 页，' + (res.endian || '') + '，压缩 ' + res.compression +
+      '），解压 ' + res.decompressed_bytes + ' B；本单暂存 ' +
+      res.staged_count + ' 格 / ' + res.batch_count + ' 批。';
+    logEvent('扫描包已并入订单 ' + state.selectedId + '：' + res.pages +
+      ' 页，暂存 ' + res.staged_count + ' 格', 'ok');
+    toast('扫描包已暂存到 ' + state.selectedId, 'ok');
+    await refreshStatus(false);
+    await loadOrderDetail();
+    await loadCanvasView();
+  } catch (e) {
+    const d = e.data || {};
+    $('tiffResult').className = 'query-result err-text';
+    $('tiffResult').textContent = '整件拒收：' + (d.error || 'ERROR') +
+      '（页 ' + (d.page ?? 0) + '，字节 ' + (d.offset ?? 0) + '）— ' + e.message;
+    logEvent('扫描包拒收：' + (d.error || '') + ' 页=' + (d.page ?? 0) +
+      ' 偏移=' + (d.offset ?? 0), 'err');
+    toast('扫描包被整件拒收，原暂存不变', 'err');
+  } finally {
+    syncTiffButton();
+  }
+});
+
+/* ---------------- retention water mark + downloads ---------------- */
+
+$('btnSetWater').addEventListener('click', async () => {
+  const mark = parseInt($('waterMark').value, 10);
+  if (!Number.isInteger(mark) || mark < 0) {
+    toast('水位版号必须是非负整数', 'err'); return;
+  }
+  try {
+    const r = await api('/api/retention/water-mark', {
+      method: 'POST', body: { water_mark: mark },
+    });
+    logEvent('留存水位' + (r.idempotent ? '保持' : '上调到') + ' v' +
+      r.water_mark, r.idempotent ? 'info' : 'ok');
+    toast('水位 = v' + r.water_mark, 'ok');
+    await refreshStatus(false);
+  } catch (e) {
+    toast('水位调整失败: ' + e.message, 'err');
+    logEvent('水位调整失败: ' + e.message, 'err');
+  }
+});
+
+$('btnDownload').addEventListener('click', async () => {
+  const from = parseInt($('dlFrom').value, 10);
+  const to = parseInt($('dlTo').value, 10);
+  if (![from, to].every(Number.isInteger)) {
+    toast('版号区间必须是整数', 'err'); return;
+  }
+  const url = '/api/retention/download?from=' + from + '&to=' + to;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      let detail = {};
+      try { detail = await res.json(); } catch { /* non-JSON */ }
+      throw Object.assign(new Error(detail.message || ('HTTP ' + res.status)),
+        { status: res.status, data: detail });
+    }
+    const blob = await res.blob();
+    const pages = res.headers.get('X-Retained-Pages') || '';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'retained-v' + from + '-v' + to + '.tif';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    logEvent('已流式下载留存包 v' + from + '..v' + to + '（' + pages +
+      ' 页，' + fmtBytes(blob.size) + '）', 'ok');
+    toast('下载完成：' + fmtBytes(blob.size), 'ok');
+    await refreshStatus(false);
+  } catch (e) {
+    const d = e.data || {};
+    if (d.error === 'VERSION_PURGED') {
+      toast('版号已清退，无法下载（留存下限 v' + d.water_mark + '）', 'err');
+      logEvent('下载拒绝：版号已清退 ' + (d.purged_versions || []).join(','), 'err');
+    } else {
+      toast('下载失败: ' + e.message, 'err');
+      logEvent('下载失败: ' + e.message, 'err');
+    }
+  }
+});
 
 /* ---------------- boot ---------------- */
 

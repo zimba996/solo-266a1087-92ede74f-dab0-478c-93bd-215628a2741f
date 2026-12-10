@@ -139,6 +139,57 @@
         </div>
       </section>
 
+      <section class="panel tiff-panel">
+        <div class="panel-head">
+          <h2>TIFF 6.0 扫描包交接</h2>
+          <span class="muted">多页 128×128 · 8 位灰度 · II/MM · 压缩 1/32773</span>
+        </div>
+        <p class="rule-hint">
+          向选中在途单上传多页扫描包，按 IFD 序叠为单批暂存：1～255 覆盖前页及原暂存，0 未测跳过，全 0 拒收；
+          坏头/IFD 成环/越界/规格或压缩不符/解压失配/超限均整件拒收并报 0 起页号与字节位置。
+        </p>
+        <div class="field-row">
+          <label class="grow">扫描包 (.tif/.tiff)
+            <input type="file" id="tiffFile" accept=".tif,.tiff,image/tiff" />
+          </label>
+          <label>解压字节上限
+            <input type="number" id="tiffCap" min="16384" step="16384"
+                   value="16777216" />
+          </label>
+          <button class="btn btn-accent" id="btnUploadTiff" type="button" disabled>
+            上传扫描包
+          </button>
+        </div>
+        <div id="tiffResult" class="query-result muted">尚未上传。需先在上方选择一张在途单。</div>
+      </section>
+
+      <section class="panel retention-panel">
+        <div class="panel-head">
+          <h2>历史版留存 / PackBits 下载</h2>
+          <span id="retentionMeta" class="muted">加载中…</span>
+        </div>
+        <div class="field-row">
+          <label>水位版号（只可单调上调）
+            <input type="number" id="waterMark" min="0" value="0" />
+          </label>
+          <button class="btn btn-primary" id="btnSetWater" type="button">上调水位</button>
+          <span class="hint" id="waterHint"></span>
+        </div>
+        <div class="field-row">
+          <label>闭区间 从版号
+            <input type="number" id="dlFrom" min="0" value="0" />
+          </label>
+          <label>到版号
+            <input type="number" id="dlTo" min="0" value="0" />
+          </label>
+          <button class="btn btn-accent" id="btnDownload" type="button">流式下载 PackBits 包</button>
+        </div>
+        <p class="rule-hint">
+          下载按闭区间版号逐页输出对应留存底图的 PackBits TIFF；已清退版号返回错误。
+          在途下载会钉住所含旧版，压实期间传完后旧版才清退。
+        </p>
+      </section>
+
       <section class="panel log-panel">
         <div class="panel-head"><h2>操作反馈 / 冲突报告</h2>
           <button class="btn btn-ghost tiny" id="btnClearLog" type="button">清空</button>

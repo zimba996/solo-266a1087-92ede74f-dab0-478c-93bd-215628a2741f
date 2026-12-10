@@ -12,14 +12,31 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
 
 try:  # support both ``python -m app.server`` and ``python app/server.py``
     from .store import GRID_SIZE, Store, StoreError
+    from . import archive as arch
+    from .tiffio import build_retrieval_header, retrieval_total_size, IFD_SIZE
 except ImportError:  # pragma: no cover
     from store import GRID_SIZE, Store, StoreError  # type: ignore
+    import archive as arch  # type: ignore
+    from tiffio import (  # type: ignore
+        build_retrieval_header, retrieval_total_size, IFD_SIZE)
+
+# Largest raw scanner upload accepted on the wire (hard guard).
+MAX_TIFF_UPLOAD_BYTES = int(
+    os.environ.get("MAX_TIFF_UPLOAD_BYTES", str(32 * 1024 * 1024)))
+# Default / maximum decompressed-byte budget per scan package.
+DEFAULT_DECOMPRESS_CAP = int(
+    os.environ.get("DEFAULT_DECOMPRESS_CAP", str(16 * 1024 * 1024)))
+MAX_DECOMPRESS_CAP = int(
+    os.environ.get("MAX_DECOMPRESS_CAP", str(64 * 1024 * 1024)))
+SPOOL_CHUNK = 64 * 1024
+DOWNLOAD_CHUNK = 64 * 1024
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STATIC_FILES = {
@@ -180,10 +197,140 @@ class WaferHandler(BaseHTTPRequestHandler):
             return {"_bare": parsed}
         return parsed
 
+    def _decompress_cap(self, query: Dict[str, str]) -> Optional[int]:
+        """Resolve the decompressed-byte budget from query/header/body."""
+        raw = (query.get("decompress_cap") or query.get("cap")
+               or self.headers.get("X-Decompress-Cap")
+               or self.headers.get("X-Decompress-Limit"))
+        if raw is None or raw == "":
+            return DEFAULT_DECOMPRESS_CAP
+        try:
+            cap = int(raw)
+        except (TypeError, ValueError):
+            raise StoreError("BAD_DECOMPRESS_CAP",
+                             "解压字节上限必须是整数: %r" % raw, 400)
+        if cap <= 0:
+            raise StoreError("BAD_DECOMPRESS_CAP",
+                             "解压字节上限必须为正整数", 400)
+        if cap > MAX_DECOMPRESS_CAP:
+            raise StoreError(
+                "DECOMPRESS_CAP_TOO_LARGE",
+                "解压字节上限 %d 超过服务端允许最大值 %d"
+                % (cap, MAX_DECOMPRESS_CAP), 400,
+                {"cap": cap, "max_cap": MAX_DECOMPRESS_CAP})
+        return cap
+
+    def _spool_binary_body(self) -> Tuple[int, str]:
+        """Stream the request body into a fresh temp file (bounded RAM).
+
+        Returns ``(content_length, temp_path)``. The caller always removes
+        the temp file. Reads at most ``MAX_TIFF_UPLOAD_BYTES`` and rejects
+        oversized/truncated requests without buffering them in memory.
+        """
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            raise StoreError("EMPTY_BODY", "扫描包请求体为空", 400)
+        if length > MAX_TIFF_UPLOAD_BYTES:
+            raise StoreError(
+                "PAYLOAD_TOO_LARGE",
+                "扫描包 %d 字节超过上传上限 %d"
+                % (length, MAX_TIFF_UPLOAD_BYTES), 413,
+                {"length": length, "max_length": MAX_TIFF_UPLOAD_BYTES})
+        fd, tmp_path = tempfile.mkstemp(prefix="tiff-in-", suffix=".bin",
+                                        dir=self.store.data_dir)
+        received = 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                while received < length:
+                    chunk = self.rfile.read(
+                        min(SPOOL_CHUNK, length - received))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    received += len(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+        except BaseException:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        if received != length:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise StoreError(
+                "TRUNCATED_UPLOAD",
+                "扫描包传输截断：声明 %d 字节，实得 %d 字节"
+                % (length, received), 400,
+                {"expected": length, "received": received})
+        return length, tmp_path
+
     def _query(self) -> Dict[str, str]:
         parsed = urllib.parse.urlsplit(self.path)
         return {k: v[-1] for k, v in
                 urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+
+    def _stream_retrieval(self, plan: Dict[str, Any]) -> None:
+        """Stream a multi-page PackBits TIFF for the pinned lease.
+
+        The state lock is released during transmission; the lease keeps the
+        referenced frames alive across concurrent merges/water-mark/compact
+        operations. The wire layout interleaves each IFD block with its
+        archived PackBits strip, so only one 64 KiB chunk is resident at a
+        time and extra memory does not grow with the page count.
+        """
+        versions = plan["versions"]
+        entries = plan["entries"]
+        packed_sizes = [int(e["payload_len"]) for e in entries]
+        header, layout = build_retrieval_header(versions, packed_sizes)
+        total = retrieval_total_size(packed_sizes)
+
+        fname = "retained-v%d-v%d.tif" % (versions[0], versions[-1])
+        self.send_response(200)
+        self.send_header("Content-Type", "image/tiff")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Content-Disposition",
+            'attachment; filename="%s"' % fname)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Retained-From", str(versions[0]))
+        self.send_header("X-Retained-To", str(versions[-1]))
+        self.send_header("X-Retained-Pages", str(len(versions)))
+        self.send_header("X-Lease-Id", plan["lease_id"])
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+
+        fd = arch.open_pread_fd(plan["archive_path"])
+        try:
+            # 8-byte TIFF header first.
+            self.wfile.write(header[:8])
+            for i, ent in enumerate(entries):
+                ifd_off, _strip_off, size = layout[i]
+                # IFD block for this page (header holds all IFDs contiguously
+                # after the 8-byte preamble).
+                ifd_start = 8 + i * IFD_SIZE
+                self.wfile.write(header[ifd_start:ifd_start + IFD_SIZE])
+                # Then the archived PackBits strip, streamed in bounded chunks.
+                payload_off = int(ent["offset"]) + arch.ARCH_HEADER_SIZE
+                remaining = int(ent["payload_len"])
+                rel = 0
+                while remaining:
+                    n = min(DOWNLOAD_CHUNK, remaining)
+                    self.wfile.write(
+                        arch.pread_chunk(fd, n, payload_off + rel))
+                    rel += n
+                    remaining -= n
+                if size % 2:
+                    self.wfile.write(b"\0")      # word-align next IFD
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            os.close(fd)
 
     # ---- CORS / dispatch ---------------------------------------------
 
@@ -254,11 +401,15 @@ class WaferHandler(BaseHTTPRequestHandler):
                         "GET  /api/orders?status=active",
                         "GET  /api/orders/{id}",
                         "POST /api/orders/{id}/stage",
+                        "POST /api/orders/{id}/tiff",
                         "POST /api/orders/{id}/merge",
                         "POST /api/orders/{id}/void",
                         "GET  /api/orders/{id}/rect?x1=&y1=&x2=&y2=",
                         "GET  /api/map/rect?x1=&y1=&x2=&y2=",
                         "POST /api/query",
+                        "GET  /api/retention",
+                        "POST /api/retention/water-mark",
+                        "GET  /api/retention/download?from=&to=",
                         "POST /api/compact",
                     ],
                     "docs": "/API.md",
@@ -324,6 +475,49 @@ class WaferHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.store.compact())
                 return
 
+            # ---- historical-version retention -------------------------
+            if path in ("/api/retention", "/api/retention/status",
+                        "/api/versions", "/api/archive"):
+                self._send_json(200, self.store.retention_status())
+                return
+            if path in ("/api/retention/water-mark",
+                        "/api/retention/watermark",
+                        "/api/water-mark", "/api/watermark"):
+                body = self._read_json_body()
+                mark = body.get("water_mark")
+                if mark is None:
+                    for key in ("watermark", "mark", "version", "to"):
+                        if key in body:
+                            mark = body[key]
+                            break
+                if mark is None:
+                    mark = query.get("water_mark") or query.get("to")
+                self._send_json(200, self.store.set_water_mark(mark))
+                return
+            if path in ("/api/retention/download",
+                        "/api/retention/stream",
+                        "/api/archive/download", "/api/download"):
+                v_from = query.get("from")
+                if v_from is None:
+                    v_from = query.get("from_version")
+                v_to = query.get("to")
+                if v_to is None:
+                    v_to = query.get("to_version")
+                if v_from is None or v_to is None:
+                    raise StoreError(
+                        "BAD_VERSION",
+                        "下载需要闭区间版号区间参数 from 与 to", 400)
+                plan = self.store.begin_retrieval(v_from, v_to)
+                # Resolve frame offsets at send time under the lock so a
+                # concurrent compaction's archive rewrite cannot stale them.
+                entries = self.store.lease_entries_locked(plan["lease_id"])
+                plan["entries"] = entries
+                try:
+                    self._stream_retrieval(plan)
+                finally:
+                    self.store.end_retrieval(plan["lease_id"])
+                return
+
             # ---- single order / order-scoped routes ------------------
             parts = [p for p in path.split("/") if p]
             # /api/orders/<oid>...
@@ -367,6 +561,25 @@ class WaferHandler(BaseHTTPRequestHandler):
                         bid = body.get("batch_id") or body.get("idempotency_key") \
                             or body.get("batchKey")
                     result = self.store.stage_batch(oid, changes, bid)
+                    self._send_json(200, result)
+                    return
+
+                if action in ("tiff", "scan", "scans", "tiff-scan",
+                              "scanner", "upload"):
+                    if self.command != "POST":
+                        raise StoreError("METHOD_NOT_ALLOWED",
+                                        "tiff 扫描包需要 POST", 405)
+                    cap = self._decompress_cap(query)
+                    _length, tmp_path = self._spool_binary_body()
+                    try:
+                        with open(tmp_path, "rb") as tiff_fh:
+                            result = self.store.stage_tiff_scan(
+                                oid, tiff_fh, cap)
+                    finally:
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
                     self._send_json(200, result)
                     return
 

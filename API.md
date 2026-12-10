@@ -21,7 +21,12 @@
 | 409 | `EMPTY_ORDER` | 空单（无暂存）拒合 |
 | 409 | `MERGE_CONFLICT` | 合入冲突，整单拒绝（details.conflicts） |
 | 409 | `ORDER_NOT_ACTIVE` / `ORDER_VOIDED` / `ORDER_MERGED` | 订单状态不允许该操作 |
-| 413 | `PAYLOAD_TOO_LARGE` | 请求体过大 |
+| 410 | `VERSION_PURGED` | 请求的历史版号已被压实清退，无法下载 |
+| 413 | `PAYLOAD_TOO_LARGE` | 请求体/扫描包过大 |
+| 400 | `TIFF_BAD_HEADER` / `TIFF_NO_PAGES` / `TIFF_IFD_CYCLE` / `TIFF_TRUNCATED` / `TIFF_BAD_SPEC` / `TIFF_BAD_COMPRESSION` / `TIFF_STRIP_LENGTH_MISMATCH` / `TIFF_PACKBITS_TRUNCATED` / `TIFF_DECOMPRESS_LIMIT` / `TIFF_ALL_ZERO` | 扫描包整件拒收，details 含 0 起 `page` 与绝对字节 `offset` |
+| 400 | `BAD_DECOMPRESS_CAP` / `DECOMPRESS_CAP_TOO_LARGE` / `BAD_WATER_MARK` / `BAD_VERSION` / `VERSION_OUT_OF_RANGE` | 解压上限/水位/版号参数非法 |
+| 409 | `WATER_MARK_REGRESSION` | 水位只能单调上调 |
+| 400 | `WATER_MARK_AHEAD` | 水位高于当前版号 |
 | 500 | `INTERNAL` | 服务内部错误 |
 
 所有校验失败都**不会**改变底图或订单暂存。
@@ -277,6 +282,80 @@ HTTP 409
 
 无在途单时压实后 `volume_bytes <= 1048576`（1 MiB）。压实不改变任何领域状态与版号。
 
+## POST /api/orders/{id}/tiff （别名 /scan、/scans、/tiff-scan、/scanner、/upload）
+
+接收检视/分选机交接的**多页 TIFF 6.0 扫描包**（二进制 `application/octet-stream` 或
+`image/tiff`，请求体即文件字节，非 JSON）。规格：
+
+- 每页恰好 128×128、8 位灰度、单通道（`SamplesPerPixel=1`），光度解释 0/1；
+- 字节序 II 或 MM；每页一个 IFD，由 next-IFD 指针串联；
+- 压缩仅接受 `1`（原始）或 `32773`（PackBits）；像素 0～255 即档码。
+
+查询参数 `decompress_cap`（也可用请求头 `X-Decompress-Cap`）设置**解压字节上限**，
+缺省 16 MiB、服务端硬上限 64 MiB。服务端把请求体流式假脱机到数据卷临时文件后，
+以绝对偏移 `pread` 逐页解析，额外内存不随页数增长。
+
+叠加规则（按 IFD 序，作为单批暂存）：
+
+- 像素 `1..255` 覆盖同坐标的前页及该单原有暂存；像素 `0` 表示未测，跳过不清空；
+- 全部页面均为 0（无任何实测档码）→ `400 TIFF_ALL_ZERO`，整件拒收；
+- 坏头、IFD 成环、越界截断、规格/压缩不符、条带解压长度失配、解压超限 →
+  整件拒收，错误体带 **0 起页号 `page` 与绝对字节位置 `offset`**，原单暂存与底图不变。
+
+成功（200）：
+
+```json
+{
+  "ok": true, "source": "tiff", "order_id": "O-0001",
+  "pages": 3, "pages_with_grades": 2, "endian": "II",
+  "compression": 32773, "decompressed_bytes": 49152,
+  "accepted": 12, "new_cells": 9,
+  "staged_count": 12, "batch_count": 1, "order": { "...订单摘要": "" }
+}
+```
+
+拒收错误例：
+
+```json
+{ "ok": false, "error": "TIFF_IFD_CYCLE",
+  "message": "IFD 成环：页 2 的 IFD 偏移 240 已出现过",
+  "order_id": "O-0001", "page": 2, "offset": 240 }
+```
+
+## GET /api/retention （别名 /api/retention/status、/api/versions、/api/archive）
+
+历史版留存状态：
+
+```json
+{
+  "ok": true, "water_mark": 2, "current_version": 5,
+  "retained_low": 2, "retained_versions": [2, 3, 4, 5],
+  "retained_count": 4, "active_downloads": 1,
+  "leases": [ { "lease_id": "D-000001", "from_version": 2,
+                "to_version": 4, "pages": 3 } ]
+}
+```
+
+## POST /api/retention/water-mark （别名 /watermark、/api/water-mark）
+
+单调上调留存水位（最低留存版号）。请求体 `{"water_mark": 3}`（兼容 `watermark/mark/version/to`）。
+
+- 水位只能上调：下调返回 `409 WATER_MARK_REGRESSION`；
+- 不得高于当前版号：`400 WATER_MARK_AHEAD`；相同值幂等返回 `idempotent:true`；
+- 上调本身不立即删档，旧版在下次 `POST /api/compact` 时清退（在途下载钉住的版号除外）。
+
+## GET /api/retention/download?from=&to= （别名 /stream、/api/archive/download、/api/download）
+
+按**闭区间版号**流式下载多页 PackBits TIFF：区间内每个留存版号对应一页，逐页输出该版号
+留存底图的 PackBits 条带。响应 `Content-Type: image/tiff`，并带头
+`X-Retained-From/X-Retained-To/X-Retained-Pages/X-Lease-Id`。
+
+- 区间端点颠倒自动归一化；越界 → `400 VERSION_OUT_OF_RANGE`；
+- 区间含已清退版号 → `410 VERSION_PURGED`（details 给 `purged_versions` 与当前留存版号）；
+- 下载开始即注册**租约**钉住所含版号；期间并发合入、调水位、压实都不会删除这些帧，
+  传完释放租约后，下一次压实才清退旧版；
+- 服务端按 64 KiB 分块 `pread` 流式输出，下载额外内存与页数无关。
+
 ---
 
 ## 持久化文件（容器 `/data`，宿主命名卷 `wafer-inspect-data`）
@@ -284,9 +363,12 @@ HTTP 409
 | 文件 | 说明 |
 | --- | --- |
 | `wal.log` | 追加式帧事件日志（`GSBW` 帧，CRC32）；每个已确认操作一帧并 fsync |
-| `snapshot.bin` | 压实快照（`GSBS` 帧 + CRC + JSON）：当前网格、每坐标最后改版号/改单、订单状态（活跃单含基线与暂存） |
+| `snapshot.bin` | 压实快照（`GSBS` 帧 + CRC + JSON）：当前网格、水位、每坐标最后改版号/改单、订单状态（活跃单含基线与暂存） |
 | `snapshot.bin.tmp` | 压实临时文件，发布后原子 rename；启动时若残留直接清理 |
+| `archives.bin` | 历史版 PackBits 留存归档（`GSBA` 帧：版号 + 16 KiB 解压长 + PackBits 载荷 + CRC32），每版一帧、追加 fsync；压实时按水位/租约流式重写清退 |
+| `archives.bin.tmp` | 归档重写临时文件，原子 rename 发布；启动残留即清理 |
 
 恢复规则：快照 + 序号过滤重放 WAL 新帧；残缺/坏 CRC 尾帧截断丢弃；
+归档扫描剥离损坏尾帧、丢弃超前于已提交版号的孤儿帧并自愈缺失的当前版帧；
 进程被 SIGKILL / 容器重启 / 多次重启后，所有已成功响应的状态保留，
-未确认的半批不出现，已拔除格保持空，已作废单不复活。
+未确认的半批不出现，已拔除格保持空，已作废单不复活，已清退版号不恢复。

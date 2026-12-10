@@ -38,6 +38,13 @@ import time
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
+try:  # package-style execution (python -m app.server)
+    from . import archive as arch
+    from .tiffio import parse_multipage_tiff, TiffError
+except ImportError:  # script-style execution (python app/server.py)
+    import archive as arch  # type: ignore
+    from tiffio import parse_multipage_tiff, TiffError  # type: ignore
+
 GRID_SIZE = 128
 CELL_COUNT = GRID_SIZE * GRID_SIZE
 MAX_GRADE = 255
@@ -53,7 +60,12 @@ HEADER_SIZE = FRAME_HEADER.size
 MAX_FRAME_PAYLOAD = 64 * 1024 * 1024
 
 SNAPSHOT_FORMAT = "gsb-wafer-snapshot"
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
+
+# Historical base-map retention: the water mark is the lowest version that
+# must remain available. It can only move upwards; versions below it (and not
+# pinned by an in-flight download) are purged by compaction.
+DEFAULT_WATER_MARK = 0
 
 
 class StoreError(Exception):
@@ -145,9 +157,19 @@ class Store:
         self.next_seq = 1
         self._compacting = False
 
+        # Historical-version retention: water mark (lowest retained version,
+        # monotonically non-decreasing), the on-disk PackBits archive index
+        # (version -> frame location), and in-flight download leases.
+        self.water_mark = DEFAULT_WATER_MARK
+        self.archive_index: Dict[str, Dict[str, Any]] = {}
+        self.leases: Dict[str, Dict[str, Any]] = {}
+        self.lease_seq = 0
+
         self.snapshot_path = os.path.join(self.data_dir, "snapshot.bin")
         self.snapshot_tmp_path = os.path.join(self.data_dir, "snapshot.bin.tmp")
         self.wal_path = os.path.join(self.data_dir, "wal.log")
+        self.archive_path = os.path.join(self.data_dir, "archives.bin")
+        self.archive_tmp_path = os.path.join(self.data_dir, "archives.bin.tmp")
 
         self._wal_fd: Optional[int] = None
         self._recover()
@@ -197,6 +219,83 @@ class Store:
             pass
         except OSError:
             pass
+        # Same rule for a half-published retention archive rewrite.
+        try:
+            os.remove(self.archive_tmp_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        # Remove spooled scanner uploads left by a process killed mid-intake;
+        # they never reached a confirmed stage event.
+        try:
+            for name in os.listdir(self.data_dir):
+                if name.startswith("tiff-in-") and name.endswith(".bin"):
+                    try:
+                        os.remove(os.path.join(self.data_dir, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        self._recover_archive()
+
+    def _recover_archive(self) -> None:
+        """Scan the retention archive, strip a torn tail, self-heal frames."""
+        index, valid_end, corrupted = arch.scan_archive(self.archive_path)
+        if corrupted:
+            arch.truncate_archive(self.archive_path, valid_end)
+            index, _end, _bad = arch.scan_archive(self.archive_path)
+        # Drop orphan frames written ahead of an uncommitted (crashed) merge:
+        # their version number would otherwise collide with the next merge.
+        stale = sorted(v for v in index if v > self.version)
+        if stale:
+            keep = sorted(v for v in index if v <= self.version)
+            if keep:
+                index = arch.rewrite_keeping(self.archive_path, keep, index)
+            else:
+                index = {}
+                try:
+                    os.remove(self.archive_path)
+                except OSError:
+                    pass
+        self.archive_index = {str(v): ent for v, ent in index.items()}
+
+        # The archive must contain at least the current committed grid so
+        # downloads always work. A volume predating the archive feature (or a
+        # fully purged file) gets one frame for the current version here.
+        if not self.archive_index:
+            self._archive_append_locked(self.version, bytes(self.grid))
+            self.water_mark = self.version
+        else:
+            available = sorted(int(v) for v in self.archive_index)
+            # A water mark below the oldest available frame would advertise
+            # unreadable versions; clamp it (this only happens on hand-built
+            # volumes; normal compaction keeps them in lockstep).
+            if self.water_mark < available[0]:
+                self.water_mark = available[0]
+        # Self-heal any merge frame missing from the archive (e.g. a crash
+        # between WAL commit and archive append is impossible in live order,
+        # but hand-edited/torn volumes must still end up coherent).
+        self._archive_self_heal_locked()
+
+    def _archive_append_locked(self, version: int,
+                               decoded_grid: bytes) -> Dict[str, Any]:
+        entry = arch.append_frame(self.archive_path, version, decoded_grid)
+        self.archive_index[str(version)] = entry
+        return entry
+
+    def _archive_self_heal_locked(self) -> None:
+        """Recreate missing archive frames for known committed versions.
+
+        Only the current grid is reconstructable, so this handles the common
+        case of a missing latest frame; older missing versions stay purged and
+        queries for them report VERSION_PURGED.
+        """
+        key = str(self.version)
+        if key not in self.archive_index and len(self.grid) == CELL_COUNT:
+            self._archive_append_locked(self.version, bytes(self.grid))
+            if self.water_mark > self.version:
+                self.water_mark = self.version
 
     def _load_snapshot(self) -> bool:
         if not os.path.isfile(self.snapshot_path):
@@ -222,6 +321,9 @@ class Store:
             self.version = int(meta.get("global_version", 0))
             self.order_seq = int(meta.get("order_seq", 0))
             self.next_seq = int(meta.get("next_seq", 1))
+            self.water_mark = int(meta.get("water_mark", DEFAULT_WATER_MARK))
+            if self.water_mark < 0:
+                self.water_mark = 0
 
             grid_raw = base64.b64decode(meta["grid_b64"])
             if len(grid_raw) != CELL_COUNT:
@@ -276,6 +378,7 @@ class Store:
             self.orders = {}
             self.order_seq = 0
             self.next_seq = 1
+            self.water_mark = DEFAULT_WATER_MARK
             try:
                 import sys
                 print("store: ignoring unreadable snapshot (%s): %s"
@@ -372,6 +475,14 @@ class Store:
             order.status = "merged"
             order.merged_version = new_version
             order.terminal_at = ev.get("ts")
+            # Durable retention frame: live writes append before the WAL
+            # frame; replay only fills a genuinely missing frame.
+            if str(new_version) not in self.archive_index:
+                self._archive_append_locked(new_version, bytes(self.grid))
+        elif etype == "water":
+            mark = int(ev["water_mark"])
+            if mark >= self.water_mark:
+                self.water_mark = mark
         # Unknown event types are ignored forward-compatibly.
 
     def _commit(self, etype: str, **payload: Any) -> Dict[str, Any]:
@@ -419,6 +530,7 @@ class Store:
             "next_seq": self.next_seq,
             "global_version": self.version,
             "order_seq": self.order_seq,
+            "water_mark": self.water_mark,
             "grid_b64": base64.b64encode(bytes(self.grid)).decode("ascii"),
             "coord_ver_b64": base64.b64encode(cver_packed).decode("ascii"),
             "coord_order": {
@@ -449,13 +561,37 @@ class Store:
 
     def file_sizes(self) -> Dict[str, int]:
         out: Dict[str, int] = {}
-        for name in ("snapshot.bin", "wal.log", "snapshot.bin.tmp"):
+        for name in ("snapshot.bin", "wal.log", "snapshot.bin.tmp",
+                     "archives.bin", "archives.bin.tmp"):
             p = os.path.join(self.data_dir, name)
             try:
                 out[name] = os.path.getsize(p)
             except OSError:
                 out[name] = 0
         return out
+
+    def _retention_floor_locked(self) -> int:
+        """Lowest version that must stay on disk.
+
+        Normally the water mark; while downloads are in flight, never below
+        the oldest version pinned by a registered lease so every confirmed
+        download completes byte-for-byte even across compaction.
+        """
+        floor = self.water_mark
+        for lease in self.leases.values():
+            floor = min(floor, int(lease["from_version"]))
+        return max(0, floor)
+
+    def _retention_snapshot_locked(self) -> Dict[str, Any]:
+        versions = sorted(int(v) for v in self.archive_index)
+        return {
+            "water_mark": self.water_mark,
+            "current_version": self.version,
+            "retained_low": versions[0] if versions else self.version,
+            "retained_versions": versions,
+            "retained_count": len(versions),
+            "active_downloads": len(self.leases),
+        }
 
     def compact(self) -> Dict[str, Any]:
         """Rewrite the durable volume into one compact snapshot.
@@ -469,6 +605,24 @@ class Store:
             self._compacting = True
             try:
                 before = self.volume_bytes()
+
+                # --- retention archive: purge evicted old versions -------
+                # Stream-rewritten in the same critical section; download
+                # leases keep their pinned frames until transmission ends.
+                floor = self._retention_floor_locked()
+                keep = sorted(v for v in
+                              (int(k) for k in self.archive_index)
+                              if v >= floor)
+                if self.version not in keep:
+                    keep.append(self.version)
+                    keep.sort()
+                if os.path.isfile(self.archive_path):
+                    rewritten = arch.rewrite_keeping(
+                        self.archive_path, keep,
+                        {int(k): val for k, val in self.archive_index.items()})
+                    self.archive_index = {str(v): ent
+                                          for v, ent in rewritten.items()}
+
                 frame = self._build_snapshot_frame()
 
                 tmp_fd = os.open(self.snapshot_tmp_path,
@@ -504,7 +658,7 @@ class Store:
 
                 after = self.volume_bytes()
                 sizes = self.file_sizes()
-                return {
+                result = {
                     "ok": True,
                     "compacted": True,
                     "volume_bytes_before": before,
@@ -515,6 +669,10 @@ class Store:
                     "version": self.version,
                     "active_order_count": self._active_count_locked(),
                 }
+                result.update(self._retention_snapshot_locked())
+                result["archive_bytes"] = sizes.get("archives.bin", 0)
+                result["active_download_count"] = len(self.leases)
+                return result
             finally:
                 self._compacting = False
 
@@ -643,7 +801,7 @@ class Store:
             orders = [o.summary() for o in self.orders.values()]
             active = [s for s in orders if s["status"] == "active"]
             sizes = self.file_sizes()
-            return {
+            doc = {
                 "ok": True,
                 "grid_size": GRID_SIZE,
                 "max_grade": MAX_GRADE,
@@ -658,9 +816,13 @@ class Store:
                 "volume_bytes": self.volume_bytes(),
                 "snapshot_bytes": sizes["snapshot.bin"],
                 "wal_bytes": sizes["wal.log"],
+                "archive_bytes": sizes["archives.bin"],
                 "compacting": self._compacting,
                 "data_dir": self.data_dir,
             }
+            doc.update(self._retention_snapshot_locked())
+            doc["active_download_count"] = len(self.leases)
+            return doc
 
     def list_orders(self, status_filter: Optional[str] = None) -> Dict[str, Any]:
         with self.lock:
@@ -940,6 +1102,13 @@ class Store:
                  "v": order.staged[idx]}
                 for idx in sorted(order.staged)
             ]
+            # Retention frame first (fsynced), then the WAL merge event.
+            # Crash between them leaves one orphan archive frame; recovery
+            # ignores frames whose version is ahead of the committed state.
+            new_grid = bytearray(self.grid)
+            for ch in changes:
+                new_grid[cell_index(ch["x"], ch["y"])] = ch["v"]
+            self._archive_append_locked(new_version, bytes(new_grid))
             self._commit("merge", order_id=oid, version=new_version,
                          changes=changes)
             return {
@@ -949,6 +1118,206 @@ class Store:
                 "merged_version": new_version,
                 "applied_coordinates": len(changes),
             }
+
+    # ------------------------------------------------------------------
+    # TIFF 6.0 scanner-package intake (multi-page, IFD order, bounded RAM)
+    # ------------------------------------------------------------------
+
+    def stage_tiff_scan(self, oid: str, tiff_fh: Any,
+                        decompress_cap: Optional[int]
+                        ) -> Dict[str, Any]:
+        """Validate+overlay a multi-page TIFF scan package onto an order.
+
+        The whole package is one atomic staging operation: on any TIFF
+        violation the caller's temporary overlay is discarded, so neither the
+        order's prior staging nor the base map changes. Pixel 0 means
+        "not measured" and is skipped; 1..255 overwrite per cell, in IFD
+        order, across pages and earlier staging. A package where every page
+        is all-zero is rejected.
+        """
+        with self.lock:
+            order = self.orders.get(oid)
+            if order is None:
+                raise StoreError("ORDER_NOT_FOUND", "订单不存在: %s" % oid, 404,
+                                 {"order_id": oid})
+            if order.status != "active":
+                raise StoreError(
+                    "ORDER_NOT_ACTIVE",
+                    "订单 %s 状态为 %s，不能再接收扫描包"
+                    % (oid, order.status), 409,
+                    {"order_id": oid, "status": order.status})
+
+            # Sparse overlay built on a copy; only committed on full success.
+            overlay: Dict[int, int] = dict(order.staged)
+            before_count = len(order.staged)
+            try:
+                summary = parse_multipage_tiff(
+                    tiff_fh, overlay, decompress_cap)
+            except TiffError as exc:
+                raise StoreError(
+                    exc.code, exc.message, 400,
+                    {"order_id": oid, **exc.details})
+
+            # All-zero package: no page carried any measured grade.
+            if not overlay:
+                raise StoreError(
+                    "TIFF_ALL_ZERO",
+                    "扫描包全部页面均为 0（未测），整件拒收；原暂存不变",
+                    400, {"order_id": oid, "pages": summary["pages"],
+                          "page": 0, "offset": 0})
+
+            # Persist as one atomic "stage" WAL event of the touched cells.
+            changes = [
+                {"x": idx % GRID_SIZE, "y": idx // GRID_SIZE, "v": val}
+                for idx, val in sorted(overlay.items())
+            ]
+            self._commit("stage", order_id=oid, changes=changes, bid=None,
+                         source="tiff", pages=summary["pages"])
+            return {
+                "ok": True, "idempotent": False, "order_id": oid,
+                "source": "tiff",
+                "pages": summary["pages"],
+                "pages_with_grades": summary["pages_with_grades"],
+                "endian": summary["endian"],
+                "compression": summary["compression"],
+                "decompressed_bytes": summary["decompressed_bytes"],
+                "accepted": len(overlay),
+                "new_cells": len(overlay) - before_count,
+                "staged_count": len(order.staged),
+                "batch_count": order.batch_count,
+                "order": order.summary(),
+            }
+
+    # ------------------------------------------------------------------
+    # Retention water mark + historical PackBits downloads
+    # ------------------------------------------------------------------
+
+    def retention_status(self) -> Dict[str, Any]:
+        with self.lock:
+            doc = {"ok": True}
+            doc.update(self._retention_snapshot_locked())
+            doc["leases"] = [
+                {"lease_id": lid, "from_version": l["from_version"],
+                 "to_version": l["to_version"], "pages": l["pages"]}
+                for lid, l in sorted(self.leases.items())
+            ]
+            return doc
+
+    def set_water_mark(self, mark: Any) -> Dict[str, Any]:
+        """Raise the retention floor monotonically (never downwards)."""
+        if isinstance(mark, bool) or not isinstance(mark, int):
+            if isinstance(mark, float) and mark.is_integer():
+                mark = int(mark)
+            else:
+                raise StoreError("BAD_WATER_MARK",
+                                 "水位版号必须是整数", 400, {"value": mark})
+        if mark < 0:
+            raise StoreError("BAD_WATER_MARK",
+                             "水位版号不能为负: %d" % mark, 400,
+                             {"value": mark})
+        with self.lock:
+            if mark > self.version:
+                raise StoreError(
+                    "WATER_MARK_AHEAD",
+                    "水位不能高于当前版号 %d，请求 %d"
+                    % (self.version, mark), 400,
+                    {"current_version": self.version, "requested": mark})
+            if mark < self.water_mark:
+                raise StoreError(
+                    "WATER_MARK_REGRESSION",
+                    "水位只能单调上调：当前 %d，请求 %d"
+                    % (self.water_mark, mark), 409,
+                    {"water_mark": self.water_mark, "requested": mark})
+            if mark == self.water_mark:
+                doc = {"ok": True, "idempotent": True}
+                doc.update(self._retention_snapshot_locked())
+                return doc
+            self._commit("water", water_mark=mark)
+            doc = {"ok": True, "idempotent": False}
+            doc.update(self._retention_snapshot_locked())
+            return doc
+
+    def begin_retrieval(self, from_version: Any, to_version: Any
+                        ) -> Dict[str, Any]:
+        """Validate a closed version interval and pin a download lease.
+
+        Returns everything the HTTP layer needs to stream the multi-page
+        PackBits TIFF without holding the state lock during transmission.
+        """
+        def as_int(v: Any, name: str) -> int:
+            if isinstance(v, bool):
+                raise StoreError("BAD_VERSION",
+                                 "%s 必须是整数" % name, 400)
+            try:
+                if isinstance(v, float):
+                    if not v.is_integer():
+                        raise ValueError
+                    return int(v)
+                return int(v)
+            except (TypeError, ValueError):
+                raise StoreError("BAD_VERSION",
+                                 "%s 必须是整数" % name, 400)
+
+        v_from = as_int(from_version, "from_version")
+        v_to = as_int(to_version, "to_version")
+        with self.lock:
+            if v_from > v_to:
+                v_from, v_to = v_to, v_from
+            if v_from < 0 or v_to > self.version:
+                raise StoreError(
+                    "VERSION_OUT_OF_RANGE",
+                    "版号区间 [%d,%d] 越界，可用 0..%d"
+                    % (v_from, v_to, self.version), 400,
+                    {"from_version": v_from, "to_version": v_to,
+                     "current_version": self.version})
+            versions = list(range(v_from, v_to + 1))
+            purged = [v for v in versions
+                      if str(v) not in self.archive_index]
+            if purged:
+                raise StoreError(
+                    "VERSION_PURGED",
+                    "版号 %s 已清退，无法下载（当前留存下限 %d）"
+                    % (",".join(str(v) for v in purged[:20]),
+                       self._retention_floor_locked()), 410,
+                    {"purged_versions": purged[:100],
+                     "water_mark": self.water_mark,
+                     "retained_versions":
+                         sorted(int(k) for k in self.archive_index)})
+            self.lease_seq += 1
+            lease_id = "D-%06d" % self.lease_seq
+            self.leases[lease_id] = {
+                "lease_id": lease_id,
+                "from_version": v_from, "to_version": v_to,
+                "pages": len(versions), "created_at": now_ms(),
+            }
+            return {
+                "ok": True, "lease_id": lease_id,
+                "from_version": v_from, "to_version": v_to,
+                "versions": versions,
+                "archive_path": self.archive_path,
+                "active_download_count": len(self.leases),
+            }
+
+    def lease_entries_locked(self, lease_id: str) -> List[Dict[str, Any]]:
+        """Resolve a live lease's versions against the current archive index.
+
+        Compaction may rewrite frame offsets while a download is streaming;
+        the version->frame mapping stays valid, so entries are looked up
+        afresh at transmission time.
+        """
+        lease = self.leases.get(lease_id)
+        if lease is None:
+            raise StoreError("LEASE_NOT_FOUND",
+                             "下载租约不存在或已结束: %s" % lease_id, 404,
+                             {"lease_id": lease_id})
+        versions = list(range(lease["from_version"],
+                              lease["to_version"] + 1))
+        return [self.archive_index[str(v)] for v in versions]
+
+    def end_retrieval(self, lease_id: str) -> None:
+        """Release a download lease so its pinned frames can be compacted."""
+        with self.lock:
+            self.leases.pop(lease_id, None)
 
     def close(self) -> None:
         if self._wal_fd is not None:

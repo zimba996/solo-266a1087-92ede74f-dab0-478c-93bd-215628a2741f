@@ -187,6 +187,34 @@ async function waitFor(predicate, timeout = 15000, label = 'condition') {
     // 7) Canvas drew without throwing (boot draw path exercised).
     if (!$('gridCanvas')) throw new Error('canvas missing');
 
+    // 8) TIFF scanner-package panel: build a real one-page PackBits TIFF in
+    //    Node and upload it through the page's file input + button.
+    const tiffBytes = buildSmallTiff();
+    const file = new window.File([tiffBytes], 'scan.tif',
+      { type: 'image/tiff' });
+    const dt = new window.DataTransfer();
+    dt.items.add(file);
+    $('tiffFile').files = dt.files;
+    $('tiffFile').dispatchEvent(new window.Event('change'));
+    if ($('btnUploadTiff').disabled) throw new Error('upload button should enable with a file + active order');
+    // Select an active order again (O-0002 is still active) before upload.
+    $('btnUploadTiff').click();
+    await waitFor(() => $('tiffResult').textContent.includes('已接收'),
+      10000, 'tiff accepted result');
+    console.log('OK TIFF upload UI:', $('tiffResult').textContent.slice(0, 80));
+
+    // 9) Retention water mark + download controls render and the water mark
+    //    only moves upwards.
+    await waitFor(() => $('retentionMeta').textContent.includes('水位'),
+      8000, 'retention meta');
+    console.log('OK retention panel:', $('retentionMeta').textContent);
+    const before = parseInt($('waterMark').value, 10);
+    $('waterMark').value = String(before + 1);
+    $('btnSetWater').click();
+    await waitFor(() => parseInt($('waterMark').value, 10) === before + 1,
+      8000, 'water mark raised');
+    console.log('OK water mark raised to', $('waterMark').value);
+
     await sleep(300);
     if (pageErrors.length) {
       throw new Error('page errors:\n' + pageErrors.join('\n'));
@@ -207,4 +235,67 @@ async function waitFor(predicate, timeout = 15000, label = 'condition') {
 function stateSelectedId(doc) {
   const card = doc.querySelector('.order-card.selected');
   return card ? card.dataset.id : '(none)';
+}
+
+// Minimal one-page 128x128 PackBits grayscale TIFF (little endian).
+function buildSmallTiff() {
+  const GRID = 128;
+  const cells = GRID * GRID;
+  const pixels = Buffer.alloc(cells);
+  pixels[0] = 42;
+  pixels[GRID + 1] = 7;
+  // PackBits encode: mostly a long literal run.
+  const packed = packBits(pixels);
+  const ifdSize = 2 + 9 * 12 + 4;
+  const stripOff = 8 + ifdSize;
+  const h = Buffer.alloc(8);
+  h.write('II', 0, 'ascii');
+  h.writeUInt16LE(42, 2);
+  h.writeUInt32LE(8, 4);
+  const ifd = Buffer.alloc(ifdSize);
+  let p = 0;
+  ifd.writeUInt16LE(9, p); p += 2;
+  const entry = (tag, type, count, value) => {
+    ifd.writeUInt16LE(tag, p); ifd.writeUInt16LE(type, p + 2);
+    ifd.writeUInt32LE(count, p + 4); ifd.writeUInt32LE(value, p + 8);
+    p += 12;
+  };
+  entry(256, 3, 1, GRID);
+  entry(257, 3, 1, GRID);
+  entry(258, 3, 1, 8);
+  entry(259, 3, 1, 32773);
+  entry(262, 3, 1, 1);
+  entry(273, 4, 1, stripOff);
+  entry(277, 3, 1, 1);
+  entry(278, 3, 1, GRID);
+  entry(279, 4, 1, packed.length);
+  ifd.writeUInt32LE(0, p); // next IFD = 0
+  return Buffer.concat([h, ifd, packed]);
+}
+
+function packBits(data) {
+  const out = [];
+  let i = 0;
+  while (i < data.length) {
+    let j = i;
+    while (j < data.length &&
+      !(j + 2 < data.length && data[j] === data[j + 1] && data[j] === data[j + 2])) {
+      j++;
+    }
+    let lit = i;
+    while (lit < j) {
+      const chunk = Math.min(128, j - lit);
+      out.push(chunk - 1);
+      for (let k = 0; k < chunk; k++) out.push(data[lit + k]);
+      lit += chunk;
+    }
+    if (j >= data.length) break;
+    let k = j + 2;
+    while (k < data.length && data[k] === data[j] && k - j < 128) k++;
+    const run = k - j;
+    out.push(257 - run);
+    out.push(data[j]);
+    i = k;
+  }
+  return Buffer.from(out);
 }
